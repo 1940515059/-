@@ -325,14 +325,20 @@ def rerank_guide_chunks(
 
 
 def retrieve_travel_guide_chunks(
-    query: str, top_k: int = 3, destination: str | None = None
+    query: str, top_k: int = 3, destination: str | None = None,
+    skip_rerank: bool = False,
 ) -> tuple[list[dict[str, str]], dict[str, int], dict[str, int]]:
-    """返回带轻量 rerank 的原始攻略片段。返回 (chunks, rerank_usage, embedding_usage)。"""
+    """返回攻略片段。skip_rerank=True 时跳过 DashScope Rerank，只用向量搜索 top_k。"""
+    empty_usage = {"prompt_tokens": 0, "completion_tokens": 0}
     candidate_k = max(top_k * 2, 6)
     search_kwargs = {"query": query, "top_k": candidate_k}
     if destination:
         search_kwargs["destination"] = destination
     matched_chunks, embedding_usage = search_guide_chunks_with_usage(**search_kwargs)
+
+    if skip_rerank:
+        return matched_chunks[:top_k], empty_usage, embedding_usage
+
     reranked_chunks, rerank_usage = rerank_guide_chunks(
         query=query, matched_chunks=matched_chunks, top_k=top_k, destination=destination
     )
@@ -340,7 +346,8 @@ def retrieve_travel_guide_chunks(
 
 
 def retrieve_travel_guide(
-    query: str, top_k: int = 3, destination: str | None = None
+    query: str, top_k: int = 3, destination: str | None = None,
+    skip_rerank: bool = False,
 ) -> tuple[list[str], dict[str, int], dict[str, int]]:
     """返回最相关的攻略片段。返回 (texts, rerank_usage, embedding_usage)。"""
     empty_usage = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -353,7 +360,7 @@ def retrieve_travel_guide(
     logger.info("rag cache miss: query=%s top_k=%s", query, top_k)
 
     matched_chunks, rerank_usage, embedding_usage = retrieve_travel_guide_chunks(
-        query=query, top_k=top_k, destination=destination
+        query=query, top_k=top_k, destination=destination, skip_rerank=skip_rerank,
     )
 
     results: list[str] = []

@@ -1,16 +1,12 @@
 <script setup lang="ts">
-import axios from "axios";
 import { computed, reactive, ref } from "vue";
-import { message } from "ant-design-vue";
 
-import { generateTrip } from "../services/api";
 import type {
-  Itinerary,
   TripRequestPayload,
 } from "../types";
 
 const emit = defineEmits<{
-  generated: [itinerary: Itinerary];
+  startGenerate: [payload: TripRequestPayload];
 }>();
 
 const preferenceOptions = [
@@ -69,21 +65,6 @@ function togglePreference(list: string[], value: string) {
   }
 }
 
-function getBackendErrorMessage(data: unknown): string | null {
-  if (!data || typeof data !== "object" || !("detail" in data)) {
-    return null;
-  }
-
-  const detail = data.detail;
-  if (typeof detail === "string") {
-    return detail;
-  }
-  if (detail && typeof detail === "object" && "message" in detail) {
-    return typeof detail.message === "string" ? detail.message : null;
-  }
-  return null;
-}
-
 async function handleSubmit() {
   const payload: TripRequestPayload = {
     destination: formState.destination,
@@ -99,27 +80,12 @@ async function handleSubmit() {
   };
 
   isSubmitting.value = true;
-  try {
-    const itinerary = await generateTrip(payload);
-    message.success("行程生成成功，已切换到结果页。");
-    emit("generated", itinerary);
-  } catch (error) {
-    console.error(error);
-    if (axios.isAxiosError(error)) {
-      if (error.code === "ECONNABORTED") {
-        message.error("行程生成超时，模型返回较慢，请稍后再试。");
-      } else if (error.response) {
-        const backendMessage = getBackendErrorMessage(error.response.data);
-        message.error(backendMessage ?? `行程生成失败：后端返回 ${error.response.status}。`);
-      } else {
-        message.error("行程生成失败，请检查前端到后端的连接。");
-      }
-    } else {
-      message.error("行程生成失败，请检查后端地址或服务状态。");
-    }
-  } finally {
+  emit("startGenerate", payload);
+  // App.vue 会处理流式生成和页面切换，这里只负责禁用按钮
+  setTimeout(() => {
     isSubmitting.value = false;
-  }
+  }, 1000);
+  return;
 }
 </script>
 
@@ -240,9 +206,9 @@ async function handleSubmit() {
         :disabled="isSubmitting"
         @click="handleSubmit"
       >
-        {{ isSubmitting ? "正在生成中..." : "开始规划" }}
+        {{ isSubmitting ? "正在规划中..." : "开始规划" }}
       </button>
-      <p class="submit-hint">生成成功后会直接展示真实行程</p>
+      <p class="submit-hint" v-if="!isSubmitting">点击后将实时展示行程生成过程</p>
     </div>
   </section>
 </template>

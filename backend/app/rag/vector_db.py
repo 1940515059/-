@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from hashlib import md5
 
 import httpx
@@ -209,18 +210,31 @@ def _embed_query_with_usage(query: str) -> tuple[list[float] | None, dict[str, i
     return embeddings.embed_query(query), empty_usage
 
 
-def _get_chroma_collection():
-    """获取 Chroma collection。"""
-    try:
-        import chromadb
-    except ImportError:
-        return None
+_collection_lock = threading.Lock()
+_collection_cache: object = None
 
-    client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
-    return client.get_or_create_collection(
-        name=CHROMA_COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"},
-    )
+
+def _get_chroma_collection():
+    """获取 Chroma collection（线程安全，单例）。"""
+    global _collection_cache
+    if _collection_cache is not None:
+        return _collection_cache
+
+    with _collection_lock:
+        if _collection_cache is not None:
+            return _collection_cache
+        try:
+            import chromadb
+        except ImportError:
+            _collection_cache = False
+            return None
+
+        client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
+        _collection_cache = client.get_or_create_collection(
+            name=CHROMA_COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine"},
+        )
+        return _collection_cache
 
 
 def ingest_guide_chunks_to_chroma() -> int:

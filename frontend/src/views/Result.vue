@@ -14,6 +14,8 @@ import type { Itinerary, WeatherForecastResponse } from "../types";
 
 const props = defineProps<{
   itinerary: Itinerary | null;
+  isStreaming?: boolean;
+  streamingText?: string;
 }>();
 
 const emit = defineEmits<{
@@ -176,7 +178,31 @@ async function handleEdit() {
 </script>
 
 <template>
-  <section v-if="itinerary" class="result-page">
+  <section v-if="itinerary" class="result-page" :class="{ 'result-page--streaming': isStreaming }">
+    <!-- ===== 流式模式：居中简洁视图 ===== -->
+    <template v-if="isStreaming">
+      <div class="streaming-view">
+        <h1 class="streaming-view__dest">📍 {{ itinerary.destination }}</h1>
+        <p class="streaming-view__summary">{{ itinerary.summary }}</p>
+        <div class="streaming-view__pulse">
+          <span class="streaming-view__dot"></span>
+          {{ streamingText || "正在生成..." }}
+        </div>
+        <div v-for="day in itinerary.days" :key="day.day_index" class="streaming-day">
+          <div class="streaming-day__header">
+            <span class="streaming-day__index">第{{ day.day_index }}天</span>
+            <span class="streaming-day__theme">{{ day.theme }}</span>
+          </div>
+          <div class="streaming-day__body">
+            <div class="streaming-day__spot">🎯 {{ day.spots?.[0]?.name || "待定" }}</div>
+            <div class="streaming-day__meal">🍽️ {{ day.meals?.[0]?.name || "待定" }}</div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ===== 正常模式：双栏布局 ===== -->
+    <template v-else>
     <!-- 侧边栏 -->
     <aside class="sidebar">
       <div class="sidebar__section">
@@ -316,6 +342,7 @@ async function handleEdit() {
         </div>
       </div>
     </div>
+    </template>
   </section>
 
   <section v-else class="empty-state">
@@ -328,6 +355,105 @@ async function handleEdit() {
 </template>
 
 <style scoped>
+/* 流式模式：去掉侧边栏，居中展示 */
+.result-page--streaming {
+  grid-template-columns: 1fr !important;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+/* 流式视图 */
+.streaming-view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.streaming-view__dest {
+  font-size: 28px;
+  font-weight: 700;
+  color: #1C1C1E;
+  margin: 0;
+  text-align: center;
+}
+
+.streaming-view__summary {
+  font-size: 15px;
+  color: #3C3C43;
+  text-align: center;
+  line-height: 1.6;
+  margin: 0;
+}
+
+.streaming-view__pulse {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  color: #007AFF;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.streaming-view__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #007AFF;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+
+.streaming-day {
+  padding: 20px;
+  background: #FFFFFF;
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  animation: fadeIn 0.4s ease;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.streaming-day__header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.streaming-day__index {
+  font-size: 22px;
+  font-weight: 700;
+  color: #007AFF;
+}
+
+.streaming-day__theme {
+  font-size: 17px;
+  font-weight: 600;
+  color: #1C1C1E;
+}
+
+.streaming-day__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 4px;
+}
+
+.streaming-day__spot,
+.streaming-day__meal {
+  font-size: 14px;
+  color: #3C3C43;
+}
+
 .result-page {
   display: grid;
   grid-template-columns: 180px 1fr;

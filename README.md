@@ -9,8 +9,14 @@
 ## 📝 最近更新
 
 <details>
-<summary><strong>查看版本更新记录（最新：2026-07-26）</strong></summary>
+<summary><strong>查看版本更新记录（最新：2026-07-28）</strong></summary>
 
+- `2026-07-28`
+  - **LLM 并行生成**：行程生成从一次串行改为大纲+多天并行展开。首先生成大纲（主题/景点/餐厅），再 3 天同时展开细节，completion token 从 2679 降至 666，LLM 生成耗时约快一倍。
+  - **流式输出**：新增 `POST /trip/generate-stream` SSE 端点，推送 progress → summary → day × N → result 事件。前端点击生成后立刻跳转结果页，行程内容逐天出现并带淡入动画，流式期间隐藏侧边栏居中展示。
+  - **RAG 检索加速**：住宿/餐饮补充查询跳过 qwen3-rerank，仅用向量搜索；3 次检索（主查询+住宿+餐饮）改为并行发起；ChromaDB client 改为线程安全单例模式。
+  - **Chat/Embedding 配置分离**：新增 `CHAT_API_KEY` / `CHAT_MODEL` / `CHAT_BASE_URL` 独立配置，LLM 对话改用 DeepSeek (`deepseek-chat`)，Embedding 和 Rerank 保留 DashScope（`qwen3.7-text-embedding` / `qwen3-rerank`）。
+  - **工程改进**：后端关键步骤增加 `[timing]` 耗时日志；CORS 白名单扩展 5174 端口；`requirements.txt` 中 chromadb 版本放宽至 `>=1.3,<2.0`，兼容 Python 3.13 预编译包。
 - `2026-07-26`
   - 动态城市：新增 A/B/C 覆盖分级。6 个已沉淀城市继续走本地 RAG；其他可识别城市在候选充足时，通过高德景点、餐饮和住宿 POI 候选直接生成动态方案。用户已手工验证多个城市可以生成。
   - 真实性约束：动态 Planner 只输出候选 POI ID，服务层校验后回填真实名称、地址、坐标和图片；模型不可用或返回越界 ID 时，也只从本次真实候选池降级。

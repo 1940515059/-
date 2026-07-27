@@ -1,13 +1,76 @@
 <script setup lang="ts">
 import { ref } from "vue";
 
-import type { Itinerary } from "./types";
+import { generateTripStream } from "./services/api";
+import type { DayPlan, Itinerary, TripRequestPayload } from "./types";
 import History from "./views/History.vue";
 import Home from "./views/Home.vue";
 import Result from "./views/Result.vue";
 
 const currentView = ref<"home" | "result" | "history">("home");
 const latestItinerary = ref<Itinerary | null>(null);
+const streamingText = ref("");
+const isStreaming = ref(false);
+
+function emptyItinerary(destination: string): Itinerary {
+  return {
+    trip_id: `trip_${destination}_${new Date().toISOString().slice(0, 10)}`,
+    destination,
+    summary: "正在生成...",
+    days: [],
+    estimated_budget: 0,
+    budget_breakdown: { transport: 0, hotel: 0, meals: 0, tickets: 0, other: 0, total: 0 },
+    tips: [],
+    source_notes: [],
+  };
+}
+
+async function handleStartGenerate(payload: TripRequestPayload) {
+  // 立刻切换结果页
+  latestItinerary.value = emptyItinerary(payload.destination);
+  currentView.value = "result";
+  isStreaming.value = true;
+  streamingText.value = "正在准备...";
+
+  const partialDays: DayPlan[] = [];
+
+  try {
+    const itinerary = await generateTripStream(
+      payload,
+      (stage, detail) => {
+        streamingText.value = detail || stage;
+      },
+      (summary) => {
+        // 收到大纲：更新 summary
+        latestItinerary.value = {
+          ...emptyItinerary(payload.destination),
+          summary: summary.summary,
+          tips: summary.tips || [],
+          days: [],
+        };
+        streamingText.value = summary.summary;
+      },
+      (day) => {
+        // 收到一天：追加到 days 数组
+        partialDays.push(day);
+        latestItinerary.value = {
+          ...(latestItinerary.value || emptyItinerary(payload.destination)),
+          days: [...partialDays],
+        };
+        streamingText.value = `第${day.day_index}天 · ${day.theme}`;
+      }
+    );
+
+    latestItinerary.value = itinerary;
+    streamingText.value = "";
+    isStreaming.value = false;
+  } catch (error) {
+    console.error("Streaming generation failed:", error);
+    isStreaming.value = false;
+    streamingText.value = "";
+    currentView.value = "home";
+  }
+}
 
 function handleGenerated(itinerary: Itinerary) {
   latestItinerary.value = itinerary;
@@ -21,7 +84,6 @@ function openTrip(itinerary: Itinerary) {
 
 function updateCurrentItinerary(itinerary: Itinerary) {
   latestItinerary.value = itinerary;
-  currentView.value = "result";
 }
 </script>
 
@@ -61,11 +123,13 @@ function updateCurrentItinerary(itinerary: Itinerary) {
     <main class="page-content">
       <Home
         v-if="currentView === 'home'"
-        @generated="handleGenerated"
+        @start-generate="handleStartGenerate"
       />
       <Result
         v-else-if="currentView === 'result'"
         :itinerary="latestItinerary"
+        :is-streaming="isStreaming"
+        :streaming-text="streamingText"
         @back-home="currentView = 'home'"
         @view-history="currentView = 'history'"
         @updated="updateCurrentItinerary"

@@ -30,6 +30,13 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
 LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "1"))
 
+# Chat / 行程生成模型配置（与 Embedding 分离，可接不同服务商）
+CHAT_API_KEY = os.getenv("CHAT_API_KEY", "") or LLM_API_KEY
+CHAT_MODEL = os.getenv("CHAT_MODEL", "") or LLM_MODEL
+CHAT_BASE_URL = os.getenv("CHAT_BASE_URL", "") or LLM_BASE_URL
+CHAT_TIMEOUT_SECONDS = int(os.getenv("CHAT_TIMEOUT_SECONDS", str(LLM_TIMEOUT_SECONDS)))
+CHAT_MAX_RETRIES = int(os.getenv("CHAT_MAX_RETRIES", str(LLM_MAX_RETRIES)))
+
 
 # RAG / 向量库配置
 _chroma_db_dir_raw = Path(os.getenv("CHROMA_DB_DIR", "db/chroma_db"))

@@ -1,4 +1,7 @@
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+
+import json
 
 from app.models.schemas import (
     Itinerary,
@@ -158,6 +161,122 @@ def generate_trip(request: TripRequest) -> Itinerary:
         update={"destination": city_resolution.city},
     )
     return generate_trip_itinerary(normalized_request)
+
+
+def _sse_event(event: str, data: dict | str) -> str:
+    """构建 SSE 格式的事件。"""
+    payload = json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else data
+    return f"event: {event}\ndata: {payload}\n\n"
+
+
+@router.post("/generate-stream")
+def generate_trip_stream(request: TripRequest):
+    """流式生成行程，通过 SSE 推送大纲、逐天详情和最终结果。"""
+    try:
+        city_resolution = resolve_city(request.destination)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "invalid_destination", "message": str(exc),
+        }) from exc
+    except CityResolutionUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={
+            "code": "city_resolution_unavailable", "message": str(exc), "reason": exc.reason,
+        }) from exc
+
+    if city_resolution.tier is CityCoverageTier.INSUFFICIENT_DATA:
+        is_province = city_resolution.resolution_reason == "province_requires_city"
+        raise HTTPException(status_code=422, detail={
+            "code": "unsupported_destination_scope" if is_province else "insufficient_city_data",
+            "message": (
+                f"\"{city_resolution.city}\"是省级目的地，请输入省内具体城市后重试。"
+                if is_province
+                else f"暂时无法确认\"{city_resolution.city}\"是可规划的旅游目的地。"
+            ),
+        })
+
+    def event_stream():
+        yield _sse_event("progress", {"stage": "start", "detail": "开始处理..."})
+        yield _sse_event("progress", {"stage": "city", "detail": f"目的地：{city_resolution.city}"})
+
+        if city_resolution.tier is CityCoverageTier.DYNAMIC:
+            # 动态城市：暂保持原样
+            try:
+                candidate_pool = collect_city_candidate_pool(
+                    city=city_resolution.city,
+                    adcode=city_resolution.adcode,
+                    administrative_level=city_resolution.administrative_level,
+                )
+            except CandidateCollectionUnavailableError as exc:
+                yield _sse_event("error", {"message": str(exc), "code": "candidate_collection_unavailable"})
+                return
+
+            if not candidate_pool.meets_minimum:
+                yield _sse_event("error", {"message": f"\"{city_resolution.city}\"地点候选不足", "code": "insufficient_candidate_data"})
+                return
+
+            yield _sse_event("progress", {"stage": "generate", "detail": "正在生成行程..."})
+            normalized_request = request.model_copy(update={"destination": city_resolution.city})
+            itinerary = generate_dynamic_trip_itinerary(normalized_request, candidate_pool)
+            yield _sse_event("result", itinerary.model_dump(mode="json"))
+            return
+
+        # ===== 策划城市：拆分步骤实时推送 =====
+        from datetime import timedelta
+        from app.agents.trip_planner_agent import (
+            collect_trip_context,
+            generate_planner_draft_parallel,
+        )
+        from app.services.trip_service import generate_trip_itinerary
+
+        normalized_request = request.model_copy(update={"destination": city_resolution.city})
+        day_count = max((request.end_date - request.start_date).days + 1, 1)
+
+        # Step 1: RAG 检索
+        yield _sse_event("progress", {"stage": "rag", "detail": "正在检索本地攻略..."})
+        rag_contexts, rewrite_usage, rerank_usage, embedding_usage = collect_trip_context(
+            destination=normalized_request.destination,
+            preferences=normalized_request.preferences,
+            pace=normalized_request.pace,
+            special_notes=normalized_request.special_notes,
+        )
+
+        # Step 2: 大纲 + 并行展开
+        yield _sse_event("progress", {"stage": "outline", "detail": "正在生成行程大纲..."})
+
+        draft, planner_usage = generate_planner_draft_parallel(
+            normalized_request, rag_contexts, day_count
+        )
+        if draft is None:
+            yield _sse_event("error", {"message": "行程生成失败，请重试", "code": "generation_failed"})
+            return
+
+        # 推送 summary（前端收到后立刻切换结果页并显示概览）
+        yield _sse_event("summary", {
+            "summary": draft.summary,
+            "destination": normalized_request.destination,
+            "day_count": day_count,
+            "tips": draft.tips,
+        })
+
+        # 逐天推送（前端收到一个显示一个）
+        for day in draft.days:
+            yield _sse_event("day", day.model_dump(mode="json"))
+
+        # Step 3: 组装完整 itinerary（复用现有逻辑）
+        yield _sse_event("progress", {"stage": "generate", "detail": "正在补充地图和天气信息..."})
+        itinerary = generate_trip_itinerary(normalized_request)
+        yield _sse_event("progress", {"stage": "done", "detail": "行程生成完成！"})
+        yield _sse_event("result", itinerary.model_dump(mode="json"))
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/stats", response_model=TokenStatsResponse)

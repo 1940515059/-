@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import date as DateType, timedelta
 
 from app.agents.trip_planner_agent import (
@@ -9,6 +10,7 @@ from app.agents.trip_planner_agent import (
     generate_day_edit_draft,
     generate_dynamic_planner_draft,
     generate_planner_draft,
+    generate_planner_draft_parallel,
 )
 from app.config import ENABLE_AMAP_ENRICHMENT
 from app.models.schemas import (
@@ -505,13 +507,22 @@ def generate_trip_itinerary(request: TripRequest) -> Itinerary:
     day_count = (request.end_date - request.start_date).days + 1
     day_count = max(day_count, 1)
 
+    t0 = time.time()
     rag_contexts, rewrite_usage, rerank_usage, embedding_usage = collect_trip_context(
         destination=request.destination,
         preferences=request.preferences,
         pace=request.pace,
         special_notes=request.special_notes,
     )
-    llm_draft, planner_usage = generate_planner_draft(request, rag_contexts, day_count)
+    t1 = time.time()
+    print(f"[timing] RAG 检索耗时: {t1 - t0:.1f}s")
+
+    llm_draft, planner_usage = generate_planner_draft_parallel(request, rag_contexts, day_count)
+    # 若并行模式失败，回退到原版
+    if llm_draft is None:
+        llm_draft, planner_usage = generate_planner_draft(request, rag_contexts, day_count)
+    t2 = time.time()
+    print(f"[timing] LLM 生成耗时: {t2 - t1:.1f}s")
 
     token_usage = TokenUsage(
         rewrite_prompt_tokens=rewrite_usage.get("prompt_tokens", 0),
@@ -758,11 +769,16 @@ def generate_trip_itinerary(request: TripRequest) -> Itinerary:
         source_notes=source_notes,
         token_usage=token_usage,
     )
-    return _maybe_enrich_itinerary_with_map_data(
+    t3 = time.time()
+    itinerary = _maybe_enrich_itinerary_with_map_data(
         itinerary,
         city=request.destination,
         request_budget=request.budget,
     )
+    t4 = time.time()
+    print(f"[timing] 地图+天气+预算耗时: {t4 - t3:.1f}s")
+    print(f"[timing] ====== 总耗时: {t4 - t0:.1f}s ======")
+    return itinerary
 
 
 def edit_trip_itinerary(request: TripEditRequest) -> Itinerary:

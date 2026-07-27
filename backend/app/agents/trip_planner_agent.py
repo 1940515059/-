@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from typing import Callable
 
 from pydantic import BaseModel, Field
 
 from app.agents.tools.rag_tool import get_destination_guide_context
 from app.config import (
-    LLM_API_KEY,
-    LLM_BASE_URL,
-    LLM_MAX_RETRIES,
-    LLM_MODEL,
-    LLM_TIMEOUT_SECONDS,
+    CHAT_API_KEY,
+    CHAT_BASE_URL,
+    CHAT_MAX_RETRIES,
+    CHAT_MODEL,
+    CHAT_TIMEOUT_SECONDS,
 )
 from app.models.schemas import DayPlan, TripEditRequest, TripRequest
 from app.services.place_candidate_service import (
@@ -19,6 +21,9 @@ from app.services.place_candidate_service import (
     PlaceCandidate,
     PlaceCandidateCategory,
 )
+
+# 流式进度回调类型
+ProgressCallback = Callable[[str, str | None], None] | None
 
 
 class PlannerDayDraft(BaseModel):
@@ -73,6 +78,29 @@ class DayEditDraft(BaseModel):
     meal_name: str = Field(..., description="编辑后的餐饮名称")
     meal_notes: str = Field(..., description="编辑后的餐饮说明")
     daily_note: str = Field(..., description="编辑后的当天备注")
+
+
+# ===== 并行生成相关模型 =====
+
+class TripOutline(BaseModel):
+    """大纲：快速生成的主题框架。"""
+
+    summary: str = Field(..., description="整体概述")
+    themes: list[str] = Field(..., description="每天主题")
+    spot_names: list[str] = Field(..., description="每天主要景点名")
+    meal_names: list[str] = Field(..., description="每天餐厅名")
+
+
+class DayDetail(BaseModel):
+    """单日展开后的完整草稿。"""
+
+    day_index: int = Field(..., ge=1)
+    theme: str
+    spot_name: str
+    spot_description: str
+    meal_name: str
+    meal_notes: str
+    daily_note: str
 
 
 def _normalize_day_edit_payload(payload: dict) -> dict:
@@ -155,7 +183,7 @@ def collect_trip_context(
 
 def _build_chat_llm():
     """创建通用 ChatOpenAI 实例。"""
-    if not LLM_API_KEY:
+    if not CHAT_API_KEY:
         return None
 
     try:
@@ -164,12 +192,12 @@ def _build_chat_llm():
         return None
 
     return ChatOpenAI(
-        model=LLM_MODEL,
+        model=CHAT_MODEL,
         temperature=0.3,
-        api_key=LLM_API_KEY,
-        base_url=LLM_BASE_URL or None,
-        timeout=LLM_TIMEOUT_SECONDS,
-        max_retries=LLM_MAX_RETRIES,
+        api_key=CHAT_API_KEY,
+        base_url=CHAT_BASE_URL or None,
+        timeout=CHAT_TIMEOUT_SECONDS,
+        max_retries=CHAT_MAX_RETRIES,
     )
 
 
@@ -273,10 +301,10 @@ JSON 结构示例：
 """
 
     print("[trip_planner_agent] 准备调用大模型...")
-    print(f"[trip_planner_agent] model = {LLM_MODEL}")
-    print(f"[trip_planner_agent] base_url = {LLM_BASE_URL or '<DEFAULT>'}")
-    print(f"[trip_planner_agent] timeout = {LLM_TIMEOUT_SECONDS}s")
-    print(f"[trip_planner_agent] max_retries = {LLM_MAX_RETRIES}")
+    print(f"[trip_planner_agent] model = {CHAT_MODEL}")
+    print(f"[trip_planner_agent] base_url = {CHAT_BASE_URL or '<DEFAULT>'}")
+    print(f"[trip_planner_agent] timeout = {CHAT_TIMEOUT_SECONDS}s")
+    print(f"[trip_planner_agent] max_retries = {CHAT_MAX_RETRIES}")
 
     try:
         response = llm.invoke(
@@ -513,8 +541,8 @@ JSON 结构示例：
 """
 
     print("[trip_planner_agent] 准备调用大模型进行单日编辑...")
-    print(f"[trip_planner_agent] model = {LLM_MODEL}")
-    print(f"[trip_planner_agent] base_url = {LLM_BASE_URL or '<DEFAULT>'}")
+    print(f"[trip_planner_agent] model = {CHAT_MODEL}")
+    print(f"[trip_planner_agent] base_url = {CHAT_BASE_URL or '<DEFAULT>'}")
 
     try:
         response = llm.invoke(
@@ -553,3 +581,273 @@ JSON 结构示例：
         print(f"[trip_planner_agent] 单日编辑 JSON 解析失败: {type(exc).__name__}: {exc}")
         print(f"[trip_planner_agent] 原始返回预览: {str(raw_text)[:300]}")
         return None, token_usage
+
+
+# ===== 并行生成（大纲 + 并发展开） =====
+
+def _emit(progress: ProgressCallback, stage: str, detail: str | None = None) -> None:
+    """安全调用进度回调。"""
+    if progress is None:
+        return
+    try:
+        progress(stage, detail)
+    except Exception:
+        pass
+
+
+def _call_llm(prompt_list: list[tuple[str, str]], temperature: float = 0.3) -> tuple[str, dict[str, int]]:
+    """同步调用 LLM，返回 (raw_text, token_usage)。"""
+    empty_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    llm = _build_chat_llm()
+    if llm is None:
+        return "", empty_usage
+    llm.temperature = temperature
+    try:
+        response = llm.invoke(prompt_list)
+    except Exception as exc:
+        print(f"[trip_planner_agent] LLM 调用失败: {type(exc).__name__}: {exc}")
+        return "", empty_usage
+    usage = _extract_token_usage(response)
+    raw_text = getattr(response, "content", "")
+    if isinstance(raw_text, list):
+        raw_text = "".join(
+            item.get("text", "") if isinstance(item, dict) else str(item)
+            for item in raw_text
+        )
+    return str(raw_text), usage
+
+
+async def _call_llm_async(prompt_list: list[tuple[str, str]], temperature: float = 0.3) -> tuple[str, dict[str, int]]:
+    """异步调用 LLM，返回 (raw_text, token_usage)。"""
+    empty_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    llm = _build_chat_llm()
+    if llm is None:
+        return "", empty_usage
+    llm.temperature = temperature
+    try:
+        response = await llm.ainvoke(prompt_list)
+    except Exception as exc:
+        print(f"[trip_planner_agent] LLM 异步调用失败: {type(exc).__name__}: {exc}")
+        return "", empty_usage
+    usage = _extract_token_usage(response)
+    raw_text = getattr(response, "content", "")
+    if isinstance(raw_text, list):
+        raw_text = "".join(
+            item.get("text", "") if isinstance(item, dict) else str(item)
+            for item in raw_text
+        )
+    return str(raw_text), usage
+
+
+def generate_planner_draft_parallel(
+    request: TripRequest,
+    rag_contexts: list[str],
+    day_count: int,
+    progress: ProgressCallback = None,
+    day_callback: Callable[[PlannerDayDraft], None] | None = None,
+) -> tuple[PlannerDraft | None, dict[str, int]]:
+    """
+    大纲 + 并行展开，比一次生成全部快约 50%。
+
+    Phase 1：生成大纲（~10s）
+    Phase 2：N 天并行展开（~15s，而非 N×15s）
+    """
+    empty_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+
+    guide_context = "\n\n".join(rag_contexts) if rag_contexts else "暂无本地攻略上下文。"
+    hotel_names = _extract_entity_names(rag_contexts, r"【([^】]*(?:酒店|民宿|客栈|宾馆|饭店|旅馆|旅店)[^】]*)】")
+    restaurant_names = _extract_entity_names(rag_contexts, r"【([^】]*(?:餐厅|小吃|火锅|菜|饭|面|汤|粥|粉|私房菜)[^】]*)】")
+    hotel_list = "、".join(hotel_names[:6]) if hotel_names else "暂无"
+    restaurant_list = "、".join(restaurant_names[:6]) if restaurant_names else "暂无"
+
+    # ===== Phase 1：大纲 =====
+    _emit(progress, "outline", "正在生成行程大纲...")
+    t_outline_start = __import__("time").time()
+
+    outline_system = (
+        "你是一名旅行规划助手。请根据用户需求快速生成行程大纲。"
+        "只输出一个 JSON 对象，不要任何额外文字。"
+    )
+    outline_human = f"""
+目的地：{request.destination}
+天数：{day_count}
+人数：{request.travelers}
+预算：{request.budget}
+偏好：{'、'.join(request.preferences) if request.preferences else '无'}
+节奏：{request.pace or '适中'}
+饮食偏好：{'、'.join(request.dietary_preferences) if request.dietary_preferences else '无'}
+酒店档次：{request.hotel_level or '舒适型'}
+额外备注：{request.special_notes or '无'}
+
+本地攻略上下文：
+{guide_context}
+
+可选酒店：{hotel_list}
+可选餐厅：{restaurant_list}
+
+要求：
+1. summary：一句话概述这趟旅行
+2. themes：{day_count} 个主题，每天一个，例如 ["古城漫步", "洱海风光", "古镇探索"]
+3. spot_names：{day_count} 个景点名，必须是根据攻略上下文最值得去的
+4. meal_names：{day_count} 个餐厅名，必须从可选餐厅中选择
+
+只返回 JSON：
+{{
+  "summary": "...",
+  "themes": ["...", "..."],
+  "spot_names": ["...", "..."],
+  "meal_names": ["...", "..."]
+}}
+"""
+    outline_text, outline_usage = _call_llm(
+        [("system", outline_system), ("human", outline_human)], temperature=0.2
+    )
+    total_usage["prompt_tokens"] += outline_usage.get("prompt_tokens", 0)
+    total_usage["completion_tokens"] += outline_usage.get("completion_tokens", 0)
+
+    outline = None
+    json_text = _extract_json_object(outline_text)
+    if json_text:
+        try:
+            outline = TripOutline.model_validate(json.loads(json_text))
+        except Exception:
+            pass
+
+    t_outline_end = __import__("time").time()
+    print(f"[timing] 大纲生成: {t_outline_end - t_outline_start:.1f}s")
+
+    if outline is None:
+        print("[trip_planner_agent] 大纲生成失败，回退到串行模式")
+        draft, usage = generate_planner_draft(request, rag_contexts, day_count)
+        return draft, usage
+
+    # ===== Phase 2：并行展开每一天 =====
+    _emit(progress, "days", f"正在展开 {day_count} 天细节...")
+    t_expand_start = __import__("time").time()
+
+    async def _expand_day(index: int) -> DayDetail | None:
+        theme = outline.themes[index] if index < len(outline.themes) else f"第{index+1}天探索"
+        spot = outline.spot_names[index] if index < len(outline.spot_names) else "自由探索"
+        meal = outline.meal_names[index] if index < len(outline.meal_names) else "当地特色"
+
+        expand_system = (
+            "你是旅行规划助手。请基于给定的主题、景点和餐厅，"
+            "展开一天的详细行程说明。只输出 JSON，不要额外文字。"
+        )
+        expand_human = f"""
+目的地：{request.destination}
+第 {index+1} 天
+主题：{theme}
+景点：{spot}
+餐厅：{meal}
+节奏：{request.pace or '适中'}
+偏好：{'、'.join(request.preferences) if request.preferences else '无'}
+额外备注：{request.special_notes or '无'}
+
+攻略上下文：
+{guide_context}
+
+要求：
+1. 景点理由要具体，融入攻略中的真实信息
+2. 餐饮说明要简练
+3. 当天备注体现节奏和偏好
+4. 只返回 JSON：{{"day_index": {index+1}, "theme": "...", "spot_name": "...", "spot_description": "...", "meal_name": "...", "meal_notes": "...", "daily_note": "..."}}
+"""
+        raw, usage = await _call_llm_async(
+            [("system", expand_system), ("human", expand_human)], temperature=0.3
+        )
+        nonlocal_usage = total_usage
+        nonlocal_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
+        nonlocal_usage["completion_tokens"] += usage.get("completion_tokens", 0)
+
+        jt = _extract_json_object(raw)
+        if jt is None:
+            return None
+        try:
+            return DayDetail.model_validate(json.loads(jt))
+        except Exception:
+            return None
+
+    # 在任何环境下都能跑并行：用新线程各自创建事件循环
+    try:
+        import concurrent.futures
+
+        def _run_day(index: int) -> DayDetail | None:
+            """在新线程中创建独立事件循环，跑异步展开。"""
+            loop = asyncio.new_event_loop()
+            try:
+                asyncio.set_event_loop(loop)
+                return loop.run_until_complete(_expand_day(index))
+            finally:
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(day_count, 5)) as pool:
+            day_details = list(pool.map(_run_day, range(day_count)))
+    except Exception:
+        # 降级：串行展开
+        print("[trip_planner_agent] 并行展开失败，降级为串行")
+        day_details = []
+        for i in range(day_count):
+            try:
+                dd = _run_day(i)
+                day_details.append(dd)
+            except Exception:
+                day_details.append(None)
+
+    t_expand_end = __import__("time").time()
+    print(f"[timing] 并行展开 {day_count} 天: {t_expand_end - t_expand_start:.1f}s")
+
+    _emit(progress, "done", "行程生成完成")
+
+    # ===== 组装结果 =====
+    tips: list[str] = []
+    if "看日落" in (request.special_notes or ""):
+        tips.append("看日落的最佳时间一般在傍晚 18:30-19:30，建议提前 20 分钟到达观赏位置。")
+
+    days: list[PlannerDayDraft] = []
+    for i, dd in enumerate(day_details):
+        if dd is not None:
+            day_draft = PlannerDayDraft(
+                day_index=i + 1,
+                theme=dd.theme,
+                spot_name=dd.spot_name,
+                spot_description=dd.spot_description,
+                meal_name=dd.meal_name,
+                meal_notes=dd.meal_notes,
+                daily_note=dd.daily_note,
+            )
+        else:
+            day_draft = PlannerDayDraft(
+                day_index=i + 1,
+                theme=outline.themes[i] if i < len(outline.themes) else f"第{i+1}天探索",
+                spot_name=outline.spot_names[i] if i < len(outline.spot_names) else "自由探索",
+                spot_description="根据攻略推荐的景点安排。",
+                meal_name=outline.meal_names[i] if i < len(outline.meal_names) else "当地特色",
+                meal_notes="来自本地攻略的餐饮建议。",
+                daily_note="以轻松节奏为主，灵活调整停留时间。",
+            )
+        days.append(day_draft)
+        if day_callback is not None:
+            try:
+                day_callback(day_draft)
+            except Exception:
+                pass
+
+    draft = PlannerDraft(summary=outline.summary, tips=tips, days=days)
+
+    print(
+        "[trip_planner_agent] 并行生成完成。"
+        f"outline: prompt={outline_usage.get('prompt_tokens', 0)}, "
+        f"completion={outline_usage.get('completion_tokens', 0)}"
+    )
+    print(
+        f"[trip_planner_agent] total: prompt={total_usage['prompt_tokens']}, "
+        f"completion={total_usage['completion_tokens']}"
+    )
+    print(
+        f"[timing] 并行生成总计: outline={t_outline_end - t_outline_start:.1f}s + "
+        f"expand={t_expand_end - t_expand_start:.1f}s = "
+        f"{t_expand_end - t_outline_start:.1f}s"
+    )
+    return draft, total_usage

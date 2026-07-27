@@ -4,11 +4,11 @@ from functools import lru_cache
 
 from app.config import (
     BACKEND_DIR,
-    LLM_API_KEY,
-    LLM_BASE_URL,
-    LLM_MAX_RETRIES,
-    LLM_MODEL,
-    LLM_TIMEOUT_SECONDS,
+    CHAT_API_KEY,
+    CHAT_BASE_URL,
+    CHAT_MAX_RETRIES,
+    CHAT_MODEL,
+    CHAT_TIMEOUT_SECONDS,
 )
 from app.rag.retriever import retrieve_travel_guide
 
@@ -100,19 +100,19 @@ def _extract_note_keywords(special_notes: str | None, destination: str | None = 
 
 def _build_chat_llm():
     """创建 ChatOpenAI 实例，用于 Query Rewrite。"""
-    if not LLM_API_KEY:
+    if not CHAT_API_KEY:
         return None
     try:
         from langchain_openai import ChatOpenAI
     except ImportError:
         return None
     return ChatOpenAI(
-        model=LLM_MODEL,
+        model=CHAT_MODEL,
         temperature=0.2,
-        api_key=LLM_API_KEY,
-        base_url=LLM_BASE_URL or None,
-        timeout=LLM_TIMEOUT_SECONDS,
-        max_retries=LLM_MAX_RETRIES,
+        api_key=CHAT_API_KEY,
+        base_url=CHAT_BASE_URL or None,
+        timeout=CHAT_TIMEOUT_SECONDS,
+        max_retries=CHAT_MAX_RETRIES,
     )
 
 
@@ -259,23 +259,37 @@ def get_destination_guide_context(
         pace=pace,
         special_notes=special_notes,
     )
-    contexts, rerank_usage, embedding_usage = retrieve_travel_guide(
-        query=query, top_k=top_k, destination=destination
-    )
+    # 主检索 + 住宿 + 餐饮 全部并行发起（3 个查询互不依赖）
+    from concurrent.futures import ThreadPoolExecutor
+    supplement_queries = [
+        f"{destination} 住宿 酒店 民宿",
+        f"{destination} 餐饮 美食 餐厅",
+    ]
 
-    # 补充检索住宿和餐饮 chunk，确保 LLM 能获取真实商户名
-    existing_set = set(contexts)
-    for supplement_query in [f"{destination} 住宿 酒店 民宿", f"{destination} 餐饮 美食 餐厅"]:
-        extra_contexts, extra_rerank, extra_embed = retrieve_travel_guide(
-            query=supplement_query, top_k=2, destination=destination
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        main_future = pool.submit(
+            retrieve_travel_guide, query=query, top_k=top_k, destination=destination
         )
-        for ctx in extra_contexts:
-            if ctx not in existing_set:
-                contexts.append(ctx)
-                existing_set.add(ctx)
-        rerank_usage["prompt_tokens"] += extra_rerank.get("prompt_tokens", 0)
-        rerank_usage["completion_tokens"] += extra_rerank.get("completion_tokens", 0)
-        embedding_usage["prompt_tokens"] += extra_embed.get("prompt_tokens", 0)
-        embedding_usage["completion_tokens"] += extra_embed.get("completion_tokens", 0)
+        supplement_futures = [
+            pool.submit(
+                retrieve_travel_guide, query=q, top_k=2, destination=destination,
+                skip_rerank=True,  # 住宿/餐饮查询不需要昂贵的语义重排
+            )
+            for q in supplement_queries
+        ]
+
+        contexts, rerank_usage, embedding_usage = main_future.result()
+        existing_set = set(contexts)
+
+        for future in supplement_futures:
+            extra_contexts, extra_rerank, extra_embed = future.result()
+            for ctx in extra_contexts:
+                if ctx not in existing_set:
+                    contexts.append(ctx)
+                    existing_set.add(ctx)
+            rerank_usage["prompt_tokens"] += extra_rerank.get("prompt_tokens", 0)
+            rerank_usage["completion_tokens"] += extra_rerank.get("completion_tokens", 0)
+            embedding_usage["prompt_tokens"] += extra_embed.get("prompt_tokens", 0)
+            embedding_usage["completion_tokens"] += extra_embed.get("completion_tokens", 0)
 
     return contexts, rewrite_usage, rerank_usage, embedding_usage

@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from functools import lru_cache
 
 from app.config import (
@@ -253,13 +254,18 @@ def get_destination_guide_context(
     top_k: int = 5,
 ) -> tuple[list[str], dict[str, int], dict[str, int], dict[str, int]]:
     """根据目的地和偏好返回本地攻略片段。返回 (contexts, rewrite_usage, rerank_usage, embedding_usage)。"""
+    t_total = time.time()
+    t_rw = time.time()
     query, rewrite_usage = build_destination_query(
         destination=destination,
         preferences=preferences,
         pace=pace,
         special_notes=special_notes,
     )
+    print(f"[timing] Query Rewrite: {time.time() - t_rw:.1f}s")
+
     # 主检索 + 住宿 + 餐饮 全部并行发起（3 个查询互不依赖）
+    t_retrieve = time.time()
     from concurrent.futures import ThreadPoolExecutor
     supplement_queries = [
         f"{destination} 住宿 酒店 民宿",
@@ -292,4 +298,6 @@ def get_destination_guide_context(
             embedding_usage["prompt_tokens"] += extra_embed.get("prompt_tokens", 0)
             embedding_usage["completion_tokens"] += extra_embed.get("completion_tokens", 0)
 
+    print(f"[timing] RAG 检索(并行): {time.time() - t_retrieve:.1f}s")
+    print(f"[timing] RAG 总计(QW+检索): {time.time() - t_total:.1f}s")
     return contexts, rewrite_usage, rerank_usage, embedding_usage

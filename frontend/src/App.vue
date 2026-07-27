@@ -2,7 +2,7 @@
 import { ref } from "vue";
 
 import { generateTripStream } from "./services/api";
-import type { DayPlan, Itinerary, TripRequestPayload } from "./types";
+import type { Itinerary, TripRequestPayload } from "./types";
 import History from "./views/History.vue";
 import Home from "./views/Home.vue";
 import Result from "./views/Result.vue";
@@ -32,7 +32,7 @@ async function handleStartGenerate(payload: TripRequestPayload) {
   isStreaming.value = true;
   streamingText.value = "正在准备...";
 
-  const partialDays: DayPlan[] = [];
+  const partialDays: Itinerary["days"] = [];
 
   try {
     const itinerary = await generateTripStream(
@@ -52,7 +52,7 @@ async function handleStartGenerate(payload: TripRequestPayload) {
       },
       (day) => {
         // 收到一天：追加到 days 数组
-        partialDays.push(day);
+        partialDays.push(day as any);
         latestItinerary.value = {
           ...(latestItinerary.value || emptyItinerary(payload.destination)),
           days: [...partialDays],

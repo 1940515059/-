@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import re
+import threading
+import time as _time_module
 from typing import Callable
 
 from pydantic import BaseModel, Field
@@ -663,7 +666,7 @@ def generate_planner_draft_parallel(
 
     # ===== Phase 1：大纲 =====
     _emit(progress, "outline", "正在生成行程大纲...")
-    t_outline_start = __import__("time").time()
+    t_outline_start = _time_module.time()
 
     outline_system = (
         "你是一名旅行规划助手。请根据用户需求快速生成行程大纲。"
@@ -714,7 +717,7 @@ def generate_planner_draft_parallel(
         except Exception:
             pass
 
-    t_outline_end = __import__("time").time()
+    t_outline_end = _time_module.time()
     print(f"[timing] 大纲生成: {t_outline_end - t_outline_start:.1f}s")
 
     if outline is None:
@@ -724,7 +727,15 @@ def generate_planner_draft_parallel(
 
     # ===== Phase 2：并行展开每一天 =====
     _emit(progress, "days", f"正在展开 {day_count} 天细节...")
-    t_expand_start = __import__("time").time()
+    t_expand_start = _time_module.time()
+
+    # 并行线程的 LLM 日志会交错，先收集再到主线程打印
+    _log_lock = threading.Lock()
+    _pending_logs: list[str] = []
+
+    def _safe_print(msg: str) -> None:
+        with _log_lock:
+            _pending_logs.append(msg)
 
     async def _expand_day(index: int) -> DayDetail | None:
         theme = outline.themes[index] if index < len(outline.themes) else f"第{index+1}天探索"
@@ -763,16 +774,18 @@ def generate_planner_draft_parallel(
 
         jt = _extract_json_object(raw)
         if jt is None:
+            _safe_print(f"[Day {index+1}] LLM 返回无法解析")
             return None
         try:
-            return DayDetail.model_validate(json.loads(jt))
+            detail = DayDetail.model_validate(json.loads(jt))
+            _safe_print(f"[Day {index+1}] {detail.theme} — {detail.spot_name} / {detail.meal_name}")
+            return detail
         except Exception:
+            _safe_print(f"[Day {index+1}] JSON 校验失败")
             return None
 
     # 在任何环境下都能跑并行：用新线程各自创建事件循环
     try:
-        import concurrent.futures
-
         def _run_day(index: int) -> DayDetail | None:
             """在新线程中创建独立事件循环，跑异步展开。"""
             loop = asyncio.new_event_loop()
@@ -784,6 +797,9 @@ def generate_planner_draft_parallel(
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(day_count, 5)) as pool:
             day_details = list(pool.map(_run_day, range(day_count)))
+        # 并行完成后统一输出日志，避免交错
+        for _log in _pending_logs:
+            print(f"[trip_planner_agent] {_log}")
     except Exception:
         # 降级：串行展开
         print("[trip_planner_agent] 并行展开失败，降级为串行")
@@ -795,7 +811,7 @@ def generate_planner_draft_parallel(
             except Exception:
                 day_details.append(None)
 
-    t_expand_end = __import__("time").time()
+    t_expand_end = _time_module.time()
     print(f"[timing] 并行展开 {day_count} 天: {t_expand_end - t_expand_start:.1f}s")
 
     _emit(progress, "done", "行程生成完成")

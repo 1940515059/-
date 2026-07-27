@@ -12,11 +12,12 @@
 <summary><strong>查看版本更新记录（最新：2026-07-28）</strong></summary>
 
 - `2026-07-28`
-  - **LLM 并行生成**：行程生成从一次串行改为大纲+多天并行展开。首先生成大纲（主题/景点/餐厅），再 3 天同时展开细节，completion token 从 2679 降至 666，LLM 生成耗时约快一倍。
-  - **流式输出**：新增 `POST /trip/generate-stream` SSE 端点，推送 progress → summary → day × N → result 事件。前端点击生成后立刻跳转结果页，行程内容逐天出现并带淡入动画，流式期间隐藏侧边栏居中展示。
-  - **RAG 检索加速**：住宿/餐饮补充查询跳过 qwen3-rerank，仅用向量搜索；3 次检索（主查询+住宿+餐饮）改为并行发起；ChromaDB client 改为线程安全单例模式。
-  - **Chat/Embedding 配置分离**：新增 `CHAT_API_KEY` / `CHAT_MODEL` / `CHAT_BASE_URL` 独立配置，LLM 对话改用 DeepSeek (`deepseek-chat`)，Embedding 和 Rerank 保留 DashScope（`qwen3.7-text-embedding` / `qwen3-rerank`）。
-  - **工程改进**：后端关键步骤增加 `[timing]` 耗时日志；CORS 白名单扩展 5174 端口；`requirements.txt` 中 chromadb 版本放宽至 `>=1.3,<2.0`，兼容 Python 3.13 预编译包。
+  - **LLM 并行生成**：行程生成从一次串行改为大纲+多天并行展开。Phase 1 生成大纲（summary + 主题 + 景点名 + 餐厅名，~140 token），Phase 2 用 `asyncio` + `ThreadPoolExecutor` 并行展开每天细节（3 天并发 ~700 token）。completion token 从 2679 降至 ~700，LLM 生成耗时约快一倍（~20-30s → ~8s）。
+  - **流式输出**：新增 `POST /trip/generate-stream` SSE 端点，推送 `progress → summary → day × N → result` 事件。前端收到 `summary` 后立刻跳转结果页居中展示，逐天卡片带淡入动画，流式期间隐藏侧边栏。`generateTripStream` 用 `fetch` + `ReadableStream` 解析 SSE。
+  - **RAG 检索加速**：住宿/餐饮补充查询设 `skip_rerank=True`，跳过 qwen3-rerank 仅用向量搜索；3 次检索（主查询+住宿+餐饮）改为 `ThreadPoolExecutor` 并行发起；ChromaDB `_get_chroma_collection` 改为双重检查锁定（DCL）线程安全单例。
+  - **Chat/Embedding 配置分离**：`config.py` 新增 `CHAT_API_KEY` / `CHAT_MODEL` / `CHAT_BASE_URL` / `CHAT_TIMEOUT_SECONDS` / `CHAT_MAX_RETRIES`，LLM 对话改用 DeepSeek (`deepseek-chat`)，Embedding 和 Rerank 保留 DashScope（`qwen3.7-text-embedding` / `qwen3-rerank`）。`_build_chat_llm()` 在 `trip_planner_agent.py` 和 `rag_tool.py` 中统一切换到新变量。
+  - **全链路耗时观测**：新增完整 `[timing]` 日志 —— Query Rewrite、RAG 检索（并行）、大纲生成、并行展开（N 天）、地图+天气+预算、总耗时。并行线程的日志收集后统一输出，避免交错。
+  - **工程改进**：CORS 白名单扩展 5174 端口；`requirements.txt` 中 chromadb 版本放宽至 `>=1.3,<2.0`，兼容 Python 3.13 预编译包；移除内联 `__import__("time")` 改为顶部 import；清理未使用的 import 和死代码。
 - `2026-07-26`
   - 动态城市：新增 A/B/C 覆盖分级。6 个已沉淀城市继续走本地 RAG；其他可识别城市在候选充足时，通过高德景点、餐饮和住宿 POI 候选直接生成动态方案。用户已手工验证多个城市可以生成。
   - 真实性约束：动态 Planner 只输出候选 POI ID，服务层校验后回填真实名称、地址、坐标和图片；模型不可用或返回越界 ID 时，也只从本次真实候选池降级。
@@ -600,11 +601,18 @@ Docker Compose 将后端、前端和 Redis 打包为三个容器，统一编排�
 ```env
 # LLM
 LLM_PROVIDER=openai_compatible          # 固定值，使用 OpenAI 兼容接口
-LLM_API_KEY=your_api_key                # OpenAI-compatible 服务的 API Key
-LLM_MODEL=your_chat_model               # 生成模型，例如 deepseek-v4-flash
-LLM_BASE_URL=https://your-provider/v1   # 服务的 OpenAI-compatible 地址
-LLM_TIMEOUT_SECONDS=60                  # 单次 LLM 调用超时
-LLM_MAX_RETRIES=1                       # 失败重试次数
+LLM_API_KEY=your_api_key                # Embedding/Rerank 服务 API Key（DashScope）
+LLM_MODEL=your_chat_model               # 生成模型，例如 qwen3.7-plus
+LLM_BASE_URL=https://your-provider/v1   # Embedding/Rerank 服务地址
+LLM_TIMEOUT_SECONDS=120                 # 单次 LLM 调用超时（秒）
+LLM_MAX_RETRIES=2                       # 失败重试次数
+
+# Chat / 行程生成模型（独立配置，可指向不同服务商）
+CHAT_API_KEY=your_chat_api_key          # Chat 专用 Key（为空时回退到 LLM_API_KEY）
+CHAT_MODEL=deepseek-chat               # Chat 专用模型
+CHAT_BASE_URL=https://api.deepseek.com/v1  # Chat 专用地址
+CHAT_TIMEOUT_SECONDS=120                # Chat 超时（秒）
+CHAT_MAX_RETRIES=2                      # Chat 重试次数
 
 # RAG / 向量库
 CHROMA_DB_DIR=db/chroma_db              # ChromaDB 持久化目录
@@ -671,6 +679,7 @@ written_count: 9
 | `GET` | `/` | 服务启动检查 |
 | `GET` | `/health` | 健康检查 |
 | `POST` | `/trip/generate` | 生成行程 |
+| `POST` | `/trip/generate-stream` | 流式生成行程（SSE） |
 | `GET` | `/trip/stats` | 查询已保存行程的 token 消耗统计 |
 | `POST` | `/trip/edit` | 智能编辑行程 |
 | `POST` | `/trip/save` | 保存行程 |

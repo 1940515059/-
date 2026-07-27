@@ -1,7 +1,6 @@
 import axios from "axios";
 
 import type {
-  DayPlan,
   Itinerary,
   TripDetailResponse,
   TripEditPayload,
@@ -28,7 +27,15 @@ export async function generateTripStream(
   payload: TripRequestPayload,
   onProgress: (stage: string, detail: string | null) => void,
   onSummary?: (data: { summary: string; destination: string; day_count: number; tips: string[] }) => void,
-  onDay?: (day: DayPlan) => void
+  onDay?: (day: {
+    day_index: number;
+    theme: string;
+    spot_name: string;
+    spot_description: string;
+    meal_name: string;
+    meal_notes: string;
+    daily_note: string;
+  }) => void
 ): Promise<Itinerary> {
   const response = await fetch(`${API_BASE_URL}/trip/generate-stream`, {
     method: "POST",

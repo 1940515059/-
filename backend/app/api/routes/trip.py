@@ -195,6 +195,7 @@ def generate_trip_stream(request: TripRequest):
         })
 
     def event_stream():
+        _stream_total = __import__("time").time()
         yield _sse_event("progress", {"stage": "start", "detail": "开始处理..."})
         yield _sse_event("progress", {"stage": "city", "detail": f"目的地：{city_resolution.city}"})
 
@@ -221,13 +222,10 @@ def generate_trip_stream(request: TripRequest):
             return
 
         # ===== 策划城市：拆分步骤实时推送 =====
-        from datetime import timedelta
         from app.agents.trip_planner_agent import (
             collect_trip_context,
             generate_planner_draft_parallel,
         )
-        from app.services.trip_service import generate_trip_itinerary
-
         normalized_request = request.model_copy(update={"destination": city_resolution.city})
         day_count = max((request.end_date - request.start_date).days + 1, 1)
 
@@ -262,9 +260,81 @@ def generate_trip_stream(request: TripRequest):
         for day in draft.days:
             yield _sse_event("day", day.model_dump(mode="json"))
 
-        # Step 3: 组装完整 itinerary（复用现有逻辑）
+        # Step 3: 从 draft 构建 itinerary（不再重复 RAG 和 LLM）
         yield _sse_event("progress", {"stage": "generate", "detail": "正在补充地图和天气信息..."})
-        itinerary = generate_trip_itinerary(normalized_request)
+
+        from datetime import timedelta as _td
+        from app.models.schemas import (
+            BudgetBreakdown, DayPlan, HotelItem, Itinerary, MealItem,
+            SpotItem, TokenUsage, TransportItem,
+        )
+        from app.services.trip_service import _refresh_budget_breakdown, _maybe_enrich_itinerary_with_map_data
+        from app.services.fallback_candidates import extract_fallback_candidates
+
+        fallback = extract_fallback_candidates(rag_contexts)
+        fallback_hotel = fallback["hotels"][0] if fallback["hotels"] else None
+
+        from app.services.trip_service import _estimate_ticket_cost, _build_hotel_weights, _build_meal_weights, _build_transport_weights, _prorate_amounts
+
+        _day_count = len(draft.days)
+        _ticket_costs = [_estimate_ticket_cost(d.spot_name, d.spot_description) for d in draft.days]
+        _ticket_total = round(sum(_ticket_costs), 2)
+        _target = normalized_request.budget * (0.78 if normalized_request.pace == "轻松" else 0.92 if normalized_request.pace == "紧凑" else 0.85)
+        _other_budget = round(normalized_request.budget * (0.05 + min(_day_count, 4) * 0.01), 2)
+        _allocatable = max(_target - _ticket_total - _other_budget, normalized_request.budget * 0.45)
+
+        _hotel_level = normalized_request.hotel_level or "舒适型"
+        if "豪华" in _hotel_level: _hotel_ratio = 0.62
+        elif "高档" in _hotel_level or "高端" in _hotel_level: _hotel_ratio = 0.56
+        elif "经济" in _hotel_level: _hotel_ratio = 0.40
+        else: _hotel_ratio = 0.50
+        _meal_ratio = 0.28 if "美食" in normalized_request.preferences else 0.22
+        _transport_ratio = max(0.12, 1 - _hotel_ratio - _meal_ratio)
+        _ratio_sum = _hotel_ratio + _meal_ratio + _transport_ratio
+
+        _daily_hotel = _prorate_amounts(_allocatable * _hotel_ratio / _ratio_sum, _build_hotel_weights(_day_count, normalized_request.start_date))
+        _daily_meal = _prorate_amounts(_allocatable * _meal_ratio / _ratio_sum, _build_meal_weights(_day_count, normalized_request.preferences))
+        _daily_transport = _prorate_amounts(_allocatable * _transport_ratio / _ratio_sum, _build_transport_weights(_day_count, normalized_request.pace))
+
+        _days: list[DayPlan] = []
+        for _idx, _day in enumerate(draft.days):
+            _date = normalized_request.start_date + _td(days=_day.day_index - 1)
+            _days.append(DayPlan(
+                day_index=_day.day_index,
+                date=_date,
+                theme=_day.theme,
+                spots=[SpotItem(name=_day.spot_name, description=_day.spot_description, location=normalized_request.destination, estimated_cost=_ticket_costs[_idx])],
+                meals=[MealItem(name=_day.meal_name, meal_type="午餐", notes=_day.meal_notes, estimated_cost=_daily_meal[_idx])],
+                hotel=HotelItem(name=fallback_hotel, level=_hotel_level, location=normalized_request.destination, estimated_cost=_daily_hotel[_idx]) if fallback_hotel else None,
+                transport=[TransportItem(mode="打车", from_place=f"{normalized_request.destination} 出发点", to_place=_day.spot_name, estimated_cost=_daily_transport[_idx], duration="30 分钟")],
+                notes=[f"当前旅行节奏：{normalized_request.pace or '适中'}", _day.daily_note],
+            ))
+
+        itinerary = Itinerary(
+            trip_id=f"trip_{normalized_request.destination}_{normalized_request.start_date.isoformat()}",
+            destination=normalized_request.destination,
+            summary=draft.summary,
+            days=_days,
+            estimated_budget=0.0,
+            budget_breakdown=BudgetBreakdown(),
+            tips=draft.tips,
+            source_notes=["Itinerary assembled by streaming endpoint with parallel planner draft."],
+            token_usage=TokenUsage(
+                rewrite_prompt_tokens=rewrite_usage.get("prompt_tokens", 0),
+                rewrite_completion_tokens=rewrite_usage.get("completion_tokens", 0),
+                embedding_prompt_tokens=embedding_usage.get("prompt_tokens", 0),
+                embedding_completion_tokens=embedding_usage.get("completion_tokens", 0),
+                planner_prompt_tokens=planner_usage.get("prompt_tokens", 0),
+                planner_completion_tokens=planner_usage.get("completion_tokens", 0),
+                rerank_prompt_tokens=rerank_usage.get("prompt_tokens", 0),
+                rerank_completion_tokens=rerank_usage.get("completion_tokens", 0),
+            ),
+        )
+        _t_map = __import__("time").time()
+        itinerary = _refresh_budget_breakdown(itinerary, normalized_request.budget)
+        itinerary = _maybe_enrich_itinerary_with_map_data(itinerary, city=normalized_request.destination, request_budget=normalized_request.budget)
+        print(f"[timing] 地图+天气+预算: {__import__('time').time() - _t_map:.1f}s")
+        print(f"[timing] ====== 总耗时(流式): {__import__('time').time() - _stream_total:.1f}s ======")
         yield _sse_event("progress", {"stage": "done", "detail": "行程生成完成！"})
         yield _sse_event("result", itinerary.model_dump(mode="json"))
 

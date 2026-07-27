@@ -188,14 +188,16 @@ async function handleEdit() {
           <span class="streaming-view__dot"></span>
           {{ streamingText || "正在生成..." }}
         </div>
-        <div v-for="day in itinerary.days" :key="day.day_index" class="streaming-day">
+        <div v-for="(day, _idx) in itinerary.days" :key="'sd'+_idx" class="streaming-day">
           <div class="streaming-day__header">
             <span class="streaming-day__index">第{{ day.day_index }}天</span>
             <span class="streaming-day__theme">{{ day.theme }}</span>
           </div>
           <div class="streaming-day__body">
-            <div class="streaming-day__spot">🎯 {{ day.spots?.[0]?.name || "待定" }}</div>
-            <div class="streaming-day__meal">🍽️ {{ day.meals?.[0]?.name || "待定" }}</div>
+            <!-- 流式数据为扁平的 PlannerDayDraft 结构 -->
+            <div class="streaming-day__spot">🎯 {{ (day as any).spot_name || day.spots?.[0]?.name || "待定" }}</div>
+            <div class="streaming-day__spot-desc">{{ (day as any).spot_description || day.spots?.[0]?.description }}</div>
+            <div class="streaming-day__meal">🍽️ {{ (day as any).meal_name || day.meals?.[0]?.name || "待定" }}</div>
           </div>
         </div>
       </div>

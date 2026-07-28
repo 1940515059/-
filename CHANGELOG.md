@@ -2,6 +2,32 @@
 
 > 这里只记录项目功能、架构和工程能力相关的更新，不记录简历、面试文档等个人整理内容。
 
+## 2026-07-28
+
+### 行程生成加速
+
+- LLM 行程生成从一次串行改为大纲+多天并行展开：先生成大纲（主题/景点/餐厅），再 N 天同时展开细节，completion token 减少约 75%，生成耗时约快一倍。
+- 3 次 RAG 检索（主查询+住宿+餐饮）改为并行发起，住宿/餐饮补充查询跳过语义重排仅用向量搜索。
+- ChromaDB client 改为线程安全单例，并行线程各自创建独立事件循环。
+
+### 流式输出
+
+- 新增 `POST /trip/generate-stream` SSE 端点，推送 progress → summary → day × N → result 事件。
+- 前端点击生成后立刻跳转结果页居中展示，行程内容逐天出现带淡入动画，流式期间隐藏侧边栏。
+- 流式端点直接从 Planner 草稿构建 itinerary，避免重复 RAG 和 LLM 调用。
+
+### Chat/Embedding 配置分离
+
+- 新增 `CHAT_API_KEY` / `CHAT_MODEL` / `CHAT_BASE_URL` 等独立配置项，Chat 和 Embedding 可分别接入不同服务商。
+- LLM 对话改用 DeepSeek（`deepseek-chat`），Embedding 和 Rerank 保留 DashScope（`qwen3.7-text-embedding` / `qwen3-rerank`）。
+
+### 可观测性与工程改进
+
+- 后端全链路增加 `[timing]` 耗时日志，覆盖 Query Rewrite、RAG 检索、大纲生成、并行展开、地图+天气+预算、总耗时。
+- 并行线程的日志收集后统一输出，避免交错。
+- chromadb 版本放宽至 `>=1.3,<2.0`，兼容 Python 3.13 预编译包。
+- CORS 白名单扩展 5174 端口；清理内联 import 和死代码。
+
 ## 2026-07-26
 
 ### 热门城市动态规划
